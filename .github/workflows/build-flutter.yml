@@ -1,0 +1,372 @@
+name: Build Flutter APK
+
+# Kontrak dengan bot (server.js):
+#   inputs : jobId, userId, payload (JSON string)
+#
+#   Build ZIP     -> payload: { mode:"zip", url|zipAssetUrl, buildType, tag, flutterVersion? }
+#   Web to APK    -> payload: { mode:"url", url, appName, iconUrl }
+#
+#   Artifact hasil: apk-<jobId>
+
+on:
+  workflow_dispatch:
+    inputs:
+      jobId:
+        description: 'Job ID from Bot'
+        required: true
+      userId:
+        description: 'User ID'
+        required: true
+      payload:
+        description: 'Build Payload (JSON)'
+        required: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-${{ github.event.inputs.jobId }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      GRADLE_OPTS: -Dorg.gradle.daemon=false -Dorg.gradle.jvmargs=-Xmx4g
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: Baca payload
+        env:
+          PAYLOAD: ${{ github.event.inputs.payload }}
+        run: |
+          set -e
+          # payload lewat env (bukan di-echo langsung) supaya aman dari karakter aneh
+          printf '%s' "$PAYLOAD" > payload.json
+          jq . payload.json >/dev/null || { echo "::error::payload bukan JSON valid"; exit 1; }
+
+          MODE=$(jq -r '.mode // "zip"' payload.json | tr 'A-Z' 'a-z')
+          case "$MODE" in
+            zip|url) ;;
+            *) echo "::error::mode '$MODE' tidak dikenal (harus zip atau url)"; exit 1 ;;
+          esac
+
+          BUILD_TYPE=$(jq -r '.buildType // "release"' payload.json | tr 'A-Z' 'a-z')
+          case "$BUILD_TYPE" in
+            release|debug|profile) ;;
+            *) echo "buildType '$BUILD_TYPE' tidak dikenal, pakai release"; BUILD_TYPE=release ;;
+          esac
+          FLUTTER_VERSION=$(jq -r '.flutterVersion // "3.47.1"' payload.json)
+
+          echo "MODE=$MODE" >> "$GITHUB_ENV"
+          echo "BUILD_TYPE=$BUILD_TYPE" >> "$GITHUB_ENV"
+          echo "FLUTTER_VERSION=$FLUTTER_VERSION" >> "$GITHUB_ENV"
+          echo "Mode: $MODE | Build: $BUILD_TYPE | Flutter: $FLUTTER_VERSION"
+
+      - name: Setup Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'zulu'
+          java-version: '17'
+
+      # versi dipilih dari bot: "3.47.1", "3.47.x" (patch terbaru seri itu), atau "latest"
+      - name: Setup Flutter (versi dipilih)
+        if: env.FLUTTER_VERSION != 'latest'
+        uses: subosito/flutter-action@v2
+        with:
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          channel: 'stable'
+          cache: true
+
+      - name: Setup Flutter (stable terbaru)
+        if: env.FLUTTER_VERSION == 'latest'
+        uses: subosito/flutter-action@v2
+        with:
+          channel: 'stable'
+          cache: true
+
+      # ───────────────────────── MODE: ZIP ─────────────────────────
+      - name: Download & extract project (ZIP)
+        if: env.MODE == 'zip'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -e
+          ASSET_URL=$(jq -r '.zipAssetUrl // .url // empty' payload.json)
+          if [ -z "$ASSET_URL" ]; then
+            echo "::error::Tidak ada zipAssetUrl/url di payload"
+            exit 1
+          fi
+
+          rm -rf project project.zip
+          mkdir -p project
+
+          echo "Download source project..."
+          if [[ "$ASSET_URL" == *"api.github.com"* ]]; then
+            curl -fL --retry 3 --retry-delay 3 \
+              -H "Authorization: Bearer ${GH_TOKEN}" \
+              -H "Accept: application/octet-stream" \
+              -o project.zip "$ASSET_URL"
+          else
+            curl -fL --retry 3 --retry-delay 3 -o project.zip "$ASSET_URL"
+          fi
+
+          unzip -q project.zip -d project
+
+          # cari pubspec.yaml terdangkal (hindari yang ada di example/ atau .symlinks)
+          PUBSPEC=$(find project -maxdepth 5 -type f -name pubspec.yaml \
+            -not -path '*/example/*' -not -path '*/.symlinks/*' -not -path '*/.dart_tool/*' \
+            | awk '{ print gsub("/","/"), $0 }' | sort -n | head -n 1 | cut -d' ' -f2-)
+
+          if [ -z "$PUBSPEC" ]; then
+            echo "::error::pubspec.yaml tidak ditemukan di dalam ZIP. Pastikan ini project Flutter yang valid."
+            find project -maxdepth 3
+            exit 1
+          fi
+
+          PROJECT_ROOT=$(cd "$(dirname "$PUBSPEC")" && pwd)
+          echo "PROJECT_ROOT=$PROJECT_ROOT" >> "$GITHUB_ENV"
+          echo "Project root: $PROJECT_ROOT"
+
+          if [ ! -d "$PROJECT_ROOT/android" ]; then
+            echo "::error::Folder android/ tidak ada. Project ini tidak bisa di-build jadi APK."
+            exit 1
+          fi
+
+      # ───────────────────────── MODE: URL (Web to APK) ─────────────────────────
+      - name: Buat project WebView (Web to APK)
+        if: env.MODE == 'url'
+        run: |
+          set -e
+
+          PROJECT_NAME=$(python3 - <<'PY'
+          import json, re, unicodedata
+          p = json.load(open('payload.json', encoding='utf-8'))
+          n = (p.get('appName') or 'Web App')
+          s = unicodedata.normalize('NFKD', n).encode('ascii', 'ignore').decode().lower()
+          s = re.sub(r'[^a-z0-9]', '', s)[:20] or 'app'
+          print('w2a_' + s)
+          PY
+          )
+          echo "Nama package: com.web2apk.$PROJECT_NAME"
+
+          rm -rf project
+          mkdir -p project
+          cd project
+          flutter create --org com.web2apk --project-name "$PROJECT_NAME" --platforms android app
+          cd app
+          echo "PROJECT_ROOT=$PWD" >> "$GITHUB_ENV"
+
+          flutter pub add webview_flutter
+
+          # ---- lib/main.dart ----
+          cat > lib/main.dart <<'DART'
+          import 'package:flutter/material.dart';
+          import 'package:flutter/services.dart';
+          import 'package:webview_flutter/webview_flutter.dart';
+
+          const String kStartUrl = __URL__;
+          const String kAppTitle = __TITLE__;
+
+          void main() {
+            WidgetsFlutterBinding.ensureInitialized();
+            runApp(const WebApp());
+          }
+
+          class WebApp extends StatelessWidget {
+            const WebApp({super.key});
+
+            @override
+            Widget build(BuildContext context) {
+              return MaterialApp(
+                title: kAppTitle,
+                debugShowCheckedModeBanner: false,
+                theme: ThemeData(useMaterial3: true, colorSchemeSeed: Colors.blue),
+                home: const WebScreen(),
+              );
+            }
+          }
+
+          class WebScreen extends StatefulWidget {
+            const WebScreen({super.key});
+
+            @override
+            State<WebScreen> createState() => _WebScreenState();
+          }
+
+          class _WebScreenState extends State<WebScreen> {
+            late final WebViewController _controller;
+            int _progress = 0;
+            bool _error = false;
+
+            @override
+            void initState() {
+              super.initState();
+              _controller = WebViewController()
+                ..setJavaScriptMode(JavaScriptMode.unrestricted)
+                ..setNavigationDelegate(
+                  NavigationDelegate(
+                    onProgress: (p) {
+                      if (mounted) setState(() => _progress = p);
+                    },
+                    onPageStarted: (_) {
+                      if (mounted) setState(() => _error = false);
+                    },
+                    onWebResourceError: (e) {
+                      if (mounted && (e.isForMainFrame ?? true)) {
+                        setState(() => _error = true);
+                      }
+                    },
+                  ),
+                )
+                ..loadRequest(Uri.parse(kStartUrl));
+            }
+
+            Future<void> _reload() async {
+              setState(() => _error = false);
+              await _controller.loadRequest(Uri.parse(kStartUrl));
+            }
+
+            @override
+            Widget build(BuildContext context) {
+              return PopScope(
+                canPop: false,
+                onPopInvokedWithResult: (didPop, _) async {
+                  if (didPop) return;
+                  if (await _controller.canGoBack()) {
+                    await _controller.goBack();
+                  } else {
+                    SystemNavigator.pop();
+                  }
+                },
+                child: Scaffold(
+                  body: SafeArea(
+                    child: Stack(
+                      children: [
+                        if (_error)
+                          Center(
+                            child: Column(
+                              mainAxisSize: MainAxisSize.min,
+                              children: [
+                                const Icon(Icons.wifi_off, size: 56),
+                                const SizedBox(height: 12),
+                                const Text('Gagal memuat halaman'),
+                                const SizedBox(height: 12),
+                                FilledButton(
+                                  onPressed: _reload,
+                                  child: const Text('Coba lagi'),
+                                ),
+                              ],
+                            ),
+                          )
+                        else
+                          WebViewWidget(controller: _controller),
+                        if (_progress < 100 && !_error)
+                          LinearProgressIndicator(value: _progress / 100),
+                      ],
+                    ),
+                  ),
+                ),
+              );
+            }
+          }
+          DART
+
+          # isi URL & judul ke main.dart (di-escape supaya aman untuk string Dart)
+          python3 - <<'PY'
+          import json, re
+          p = json.load(open('../../payload.json', encoding='utf-8'))
+          url = (p.get('url') or '').strip()
+          if not re.match(r'^https?://', url):
+              url = 'https://' + url
+          title = (p.get('appName') or 'Web App').strip() or 'Web App'
+
+          def dart_str(v):
+              return json.dumps(v, ensure_ascii=False).replace('$', '\\$')
+
+          s = open('lib/main.dart', encoding='utf-8').read()
+          s = s.replace('__URL__', dart_str(url)).replace('__TITLE__', dart_str(title))
+          open('lib/main.dart', 'w', encoding='utf-8').write(s)
+          print('URL:', url, '| Judul:', title)
+          PY
+
+          # ---- AndroidManifest: internet, http, nama app ----
+          python3 - <<'PY'
+          import json, re, html
+          p = json.load(open('../../payload.json', encoding='utf-8'))
+          name = (p.get('appName') or 'Web App').strip() or 'Web App'
+          mf = 'android/app/src/main/AndroidManifest.xml'
+          s = open(mf, encoding='utf-8').read()
+          s = re.sub(r'android:label="[^"]*"', 'android:label="%s"' % html.escape(name, quote=True), s, count=1)
+          if 'android.permission.INTERNET' not in s:
+              s = s.replace('<application', '<uses-permission android:name="android.permission.INTERNET"/>\n    <application', 1)
+          if 'usesCleartextTraffic' not in s:
+              s = s.replace('<application', '<application android:usesCleartextTraffic="true"', 1)
+          open(mf, 'w', encoding='utf-8').write(s)
+          print('Manifest diperbarui')
+          PY
+
+          # ---- Icon (opsional, kalau gagal pakai icon default) ----
+          ICON_URL=$(jq -r '.iconUrl // empty' ../../payload.json)
+          if [ -n "$ICON_URL" ]; then
+            echo "Pasang icon custom..."
+            mkdir -p assets
+            if curl -fL --proto '=http,https' --retry 2 -o assets/icon.src "$ICON_URL"; then
+              if command -v convert >/dev/null 2>&1; then
+                convert "assets/icon.src[0]" -resize 512x512 assets/icon.png || cp assets/icon.src assets/icon.png
+              else
+                cp assets/icon.src assets/icon.png
+              fi
+              rm -f assets/icon.src
+              flutter pub add --dev flutter_launcher_icons
+              cat >> pubspec.yaml <<'YML'
+
+          flutter_launcher_icons:
+            android: true
+            ios: false
+            image_path: "assets/icon.png"
+          YML
+              dart run flutter_launcher_icons || echo "::warning::Gagal memasang icon custom, pakai icon default"
+            else
+              echo "::warning::Icon tidak bisa diunduh, pakai icon default"
+            fi
+          fi
+
+      # ───────────────────────── BUILD (dua mode) ─────────────────────────
+      - name: Pub get
+        run: |
+          set -e
+          cd "$PROJECT_ROOT"
+          flutter --version
+          flutter pub get
+
+      - name: Build APK
+        run: |
+          set -e
+          cd "$PROJECT_ROOT"
+          flutter build apk --${BUILD_TYPE} --no-tree-shake-icons
+
+      - name: Locate APK
+        run: |
+          set -e
+          APK_PATH=$(find "$PROJECT_ROOT/build/app/outputs" -type f -name "*.apk" -path "*flutter-apk*" | head -n 1)
+          if [ -z "$APK_PATH" ]; then
+            APK_PATH=$(find "$PROJECT_ROOT/build" -type f -name "*.apk" | head -n 1)
+          fi
+          if [ -z "$APK_PATH" ]; then
+            echo "::error::File .apk tidak ditemukan setelah build."
+            find "$PROJECT_ROOT/build" -maxdepth 6 2>/dev/null || true
+            exit 1
+          fi
+          echo "APK_PATH=$APK_PATH" >> "$GITHUB_ENV"
+          ls -lh "$APK_PATH"
+
+      - name: Upload Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: apk-${{ github.event.inputs.jobId }}
+          path: ${{ env.APK_PATH }}
+          if-no-files-found: error
+          retention-days: 1
